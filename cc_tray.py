@@ -11,7 +11,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gio, GLib, Gtk  # noqa: E402
 
-from cc_cleanup import STATE, USER_HOME
+from cc_permissions import STATE, USER_HOME
 from cc_panel import account, main, status, usage_label
 
 ROOT = Path(__file__).resolve().parent
@@ -60,7 +60,7 @@ class Tray:
         settings = Gtk.Menu()
         self.add_item("Impostazioni").set_submenu(settings)
         self.add_item("Aggiorna limiti", lambda: self.refresh_usage(force=True), settings)
-        self.automation = Gtk.CheckMenuItem(label="Approva automaticamente la pulizia dei frame")
+        self.automation = Gtk.CheckMenuItem(label="Rispondi sempre Sì ai permessi Claude")
         self.toggle_signal = self.automation.connect("toggled", self.toggle)
         settings.append(self.automation)
         self.sign_out = self.add_item("Disconnetti account…",

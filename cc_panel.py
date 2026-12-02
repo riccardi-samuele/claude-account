@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import claude_account as account
-from cc_cleanup import STATE
+from cc_permissions import STATE
 
 
 def status():

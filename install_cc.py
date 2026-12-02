@@ -5,7 +5,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from cc_cleanup import FRAMES, STATE, USER_HOME
+from cc_permissions import STATE, USER_HOME
 from claude_account import read_json, write_json
 
 ROOT = Path(__file__).resolve().parent
@@ -13,18 +13,30 @@ SETTINGS = USER_HOME / ".claude/settings.json"
 
 
 def install_hook():
-    shell_command = shlex.join(("/usr/bin/python3", str(ROOT / "cc_cleanup.py"), "hook"))
+    command = shlex.join(("/usr/bin/python3", str(ROOT / "cc_permissions.py")))
+    legacy = shlex.join(("/usr/bin/python3", str(ROOT / "cc_cleanup.py"), "hook"))
     settings = read_json(SETTINGS) if SETTINGS.exists() else {}
-    hooks = settings.setdefault("hooks", {}).setdefault("PreToolUse", [])
-    group = {
-        "matcher": "Bash",
-        "hooks": [
-            {"type": "command", "if": rule, "command": shell_command, "timeout": 3}
-            for rule in ("Bash(rm -f *)", f"Bash(*cc_cleanup.py {FRAMES.name})")
-        ],
-    }
-    if group not in hooks:
-        hooks.append(group)
+    hooks = settings.setdefault("hooks", {})
+    changed = False
+    if "PreToolUse" in hooks:
+        remaining = []
+        for group in hooks["PreToolUse"]:
+            handlers = [handler for handler in group["hooks"] if handler.get("command") != legacy]
+            if len(handlers) != len(group["hooks"]):
+                changed = True
+            if handlers:
+                remaining.append({**group, "hooks": handlers})
+        if remaining:
+            hooks["PreToolUse"] = remaining
+        else:
+            del hooks["PreToolUse"]
+
+    requests = hooks.setdefault("PermissionRequest", [])
+    approval = {"hooks": [{"type": "command", "command": command, "timeout": 3}]}
+    if approval not in requests:
+        requests.append(approval)
+        changed = True
+    if changed:
         write_json(str(SETTINGS), settings)
 
 

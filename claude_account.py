@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """claude-account: aggiungi e scambia gli account di Claude Code, e vedi i limiti."""
 import curses
+import fcntl
 import datetime
 import glob
 import json
@@ -11,6 +12,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 
 HOME = os.path.expanduser("~")
 CRED = os.path.join(HOME, ".claude", ".credentials.json")
@@ -20,6 +22,21 @@ STORE = os.path.join(HOME, ".claude-accounts")
 API = "https://api.anthropic.com/api/oauth/"
 TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"  # il client pubblico di Claude Code
+
+
+@contextmanager
+def account_lock():
+    """Serialize CC account operations without blocking a second interface."""
+    os.makedirs(STORE, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(STORE, ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError("Another CC account operation is in progress.") from error
+        yield
+    finally:
+        os.close(fd)
 
 
 def now_ms():
@@ -122,6 +139,7 @@ def sync():
     return uuid
 
 
+@account_lock()
 def switch(uuid):
     sync()  # se fallisce non tocchiamo nulla: i token attuali andrebbero persi
     target = load(uuid)
@@ -129,10 +147,10 @@ def switch(uuid):
         cred = read_json(CRED)
     except FileNotFoundError:
         cred = {}
-    cred["claudeAiOauth"] = target["tokens"]  # le altre chiavi del file restano
-    write_json(CRED, cred)
     config = read_json(CONFIG)
+    cred["claudeAiOauth"] = target["tokens"]  # le altre chiavi del file restano
     config["oauthAccount"] = target["account"]
+    write_json(CRED, cred)
     write_json(CONFIG, config)
 
 
@@ -198,11 +216,15 @@ def fetch(scr):
     scr.refresh()
     warning = ""
     try:
-        active = sync()
+        with account_lock():
+            try:
+                active = sync()
+            except (OSError, RuntimeError) as e:
+                active, warning = active_uuid(), f"Account attivo non salvato: {e}"
+            found = accounts()
+            return active, found, {a["uuid"]: limits(a, active) for a in found}, warning
     except (OSError, RuntimeError) as e:
-        active, warning = active_uuid(), f"Account attivo non salvato: {e}"
-    found = accounts()
-    return active, found, {a["uuid"]: limits(a, active) for a in found}, warning
+        return active_uuid(), accounts(), {}, str(e)
 
 
 def draw(scr, active, found, usage, sel, msg):
@@ -305,6 +327,7 @@ def profiles(scr, data):
             msg = f"Attivo: {target['account']['emailAddress']}. Riapri le sessioni di claude già aperte."
 
 
+@account_lock()
 def add_account():
     try:
         sync()  # il login sovrascrive i token attuali: prima vanno salvati
@@ -328,7 +351,10 @@ def main():
     locale.setlocale(locale.LC_ALL, "")
     msg = ""
     while curses.wrapper(ui, msg) == "add":
-        msg = add_account()
+        try:
+            msg = add_account()
+        except (OSError, RuntimeError) as e:
+            msg = str(e)
 
 
 if __name__ == "__main__":

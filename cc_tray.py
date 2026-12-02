@@ -1,8 +1,10 @@
 """Event-driven CC indicator for the Ubuntu GNOME panel."""
 
 import ctypes
+import json
 import os
 from pathlib import Path
+from time import monotonic
 
 import gi
 
@@ -10,11 +12,12 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gio, GLib, Gtk  # noqa: E402
 
 from cc_cleanup import STATE, USER_HOME
-from cc_panel import account, main, status
+from cc_panel import account, main, status, usage_label
 
 ROOT = Path(__file__).resolve().parent
 BRIDGE = str(ROOT / "cc_panel.py")
 PYTHON = "/usr/bin/python3"
+MENU_PATH = "/org/ayatana/NotificationItem/cc_panel/Menu"
 
 
 def register_indicator(menu):
@@ -43,27 +46,32 @@ def register_indicator(menu):
 class Tray:
     def __init__(self):
         self.menu = Gtk.Menu()
-        self.active = self.add_item("No active account")
-        self.active.set_sensitive(False)
-        self.usage = self.add_item("Check usage", lambda: self.run("usage"))
-        self.switch = self.add_item("Switch account")
-        self.profiles = Gtk.Menu()
-        self.switch.set_submenu(self.profiles)
-        self.add_item("Add account…", lambda: self.terminal(PYTHON, BRIDGE, "add"))
-        self.add_item("Sign out…", lambda: self.terminal(PYTHON, BRIDGE, "logout"))
-        self.add_item("Open CC in terminal", lambda: self.terminal(str(ROOT / "claude_account.py")))
-        self.menu.append(Gtk.SeparatorMenuItem())
-        self.automation = Gtk.CheckMenuItem(label="Auto-approve frame cleanup")
-        self.toggle_signal = self.automation.connect("toggled", self.toggle)
-        self.menu.append(self.automation)
-        self.notice = self.add_item("")
-        self.notice.set_no_show_all(True)
+        self.rows = {}
+        self.profile_data = []
         self.account_id = None
+        self.limits = {}
+        self.refresh_at = 0
         self.in_flight = set()
         self.refresh_pending = False
+
+        self.notice = self.add_item("")
+        self.notice.set_no_show_all(True)
+        self.menu.append(Gtk.SeparatorMenuItem())
+        settings = Gtk.Menu()
+        self.add_item("Impostazioni").set_submenu(settings)
+        self.add_item("Aggiorna limiti", lambda: self.refresh_usage(force=True), settings)
+        self.automation = Gtk.CheckMenuItem(label="Approva automaticamente la pulizia dei frame")
+        self.toggle_signal = self.automation.connect("toggled", self.toggle)
+        settings.append(self.automation)
+        self.sign_out = self.add_item("Disconnetti account…",
+                                      lambda: self.terminal(PYTHON, BRIDGE, "logout"), settings)
+        self.add_item("Apri CC nel terminale", lambda: self.terminal(str(ROOT / "claude_account.py")), settings)
+        self.add_item("+  Aggiungi account…", lambda: self.terminal(PYTHON, BRIDGE, "add"))
         self.refresh()
         self.menu.show_all()
         self.indicator = register_indicator(self.menu)
+        self.connection = Gio.bus_get_sync(Gio.BusType.SESSION)
+        self.menu_filter = self.connection.add_filter(self.menu_event)
         self.monitors = [
             self.watch(USER_HOME, Path(account.CONFIG).name),
             self.watch(Path(account.STORE)),
@@ -74,7 +82,7 @@ class Tray:
         item = Gtk.MenuItem(label=label)
         if action:
             item.connect("activate", lambda _item: action())
-        (menu or self.menu).append(item)
+        (self.menu if menu is None else menu).append(item)
         return item
 
     def watch(self, directory, filename=None):
@@ -99,25 +107,67 @@ class Tray:
         except (OSError, ValueError, KeyError) as error:
             self.report(f"CC status unavailable · {error}")
             return GLib.SOURCE_REMOVE
-        self.active.set_label(data["email"] or "No active account")
-        self.usage.set_sensitive(bool(data["active"]) and "usage" not in self.in_flight)
-        if self.account_id != data["active"]:
-            self.usage.set_label("Check usage")
         self.account_id = data["active"]
+        self.sign_out.set_sensitive(bool(self.account_id))
         self.automation.handler_block(self.toggle_signal)
         self.automation.set_active(data["autoApprove"])
         self.automation.handler_unblock(self.toggle_signal)
 
-        for item in self.profiles.get_children():
-            self.profiles.remove(item)
-        for profile in data["profiles"]:
-            current = profile["id"] == self.account_id
-            label = ("✓  " if current else "") + profile["email"]
-            action = None if current else lambda uuid=profile["id"]: self.run("switch", uuid)
-            self.add_item(label, action, self.profiles).set_sensitive(not current)
-        self.switch.set_sensitive("switch" not in self.in_flight and
-                                  any(profile["id"] != self.account_id for profile in data["profiles"]))
-        self.profiles.show_all()
+        if data["profiles"] != self.profile_data or not self.rows:
+            self.profile_data = data["profiles"]
+            self.refresh_at = 0
+            ids = {profile["id"] for profile in self.profile_data}
+            self.limits = {uuid: value for uuid, value in self.limits.items() if uuid in ids}
+            for item in self.rows.values():
+                self.menu.remove(item)
+            self.rows = {}
+            for position, profile in enumerate(self.profile_data):
+                uuid = profile["id"]
+                item = Gtk.MenuItem()
+                item.connect("activate", lambda _item, target=uuid: self.run("switch", target))
+                self.menu.insert(item, position)
+                self.rows[uuid] = item
+                item.show()
+            if not self.rows:
+                empty = Gtk.MenuItem(label="Nessun account")
+                empty.set_sensitive(False)
+                self.menu.insert(empty, 0)
+                self.rows[None] = empty
+                empty.show()
+        self.update_rows()
+        return GLib.SOURCE_REMOVE
+
+    def update_rows(self):
+        for profile in self.profile_data:
+            uuid = profile["id"]
+            active = uuid == self.account_id
+            marker = "●" if active else "○"
+            name = profile["email"]
+            if active:
+                name += "  ·  Attivo"
+            if uuid in self.limits:
+                detail = usage_label(self.limits[uuid])
+            elif "usage" in self.in_flight:
+                detail = "Aggiornamento limiti…"
+            else:
+                detail = usage_label({})
+            item = self.rows[uuid]
+            item.set_label(f"{marker}  {name}\n     {detail}")
+            item.set_sensitive(not active and "switch" not in self.in_flight)
+
+    def menu_event(self, _connection, message, incoming, *_data):
+        # GNOME exports GTK menus over D-Bus; a remote open does not show the GTK widget.
+        if (incoming and message.get_path() == MENU_PATH and
+                message.get_interface() == "com.canonical.dbusmenu" and
+                message.get_member() == "Event" and message.get_signature() == "isvu"):
+            item, event, _, _ = message.get_body().unpack()
+            if item == 0 and event == "opened":
+                GLib.idle_add(self.refresh_usage)
+        return message
+
+    def refresh_usage(self, force=False):
+        if self.profile_data and (force or monotonic() >= self.refresh_at):
+            self.run("usage")
         return GLib.SOURCE_REMOVE
 
     def toggle(self, item):
@@ -142,18 +192,15 @@ class Tray:
         if action in self.in_flight:
             return
         self.in_flight.add(action)
-        item = self.switch if action == "switch" else self.usage
-        item.set_sensitive(False)
-        requested_account = self.account_id
-        if action == "usage":
-            self.usage.set_label("Checking usage…")
+        self.update_rows()
+        requested_profiles = self.profile_data
         try:
             proc = Gio.Subprocess.new([PYTHON, BRIDGE, action, *args],
                                       Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
         except GLib.Error as error:
             self.in_flight.remove(action)
             self.report(str(error))
-            self.refresh()
+            self.update_rows()
             return
 
         def done(process, result):
@@ -163,14 +210,13 @@ class Tray:
                 if not process.get_successful():
                     self.report(error)
                 elif action == "switch":
-                    self.report(output)
-                elif requested_account == self.account_id:
-                    self.usage.set_label(output.strip())
-            except GLib.Error as error:
+                    self.report("Account cambiato. Riapri le sessioni Claude Code per usarlo.")
+                elif requested_profiles == self.profile_data:
+                    self.limits = json.loads(output)
+                    self.refresh_at = monotonic() + (120 if any(self.limits.values()) else 30)
+            except (GLib.Error, ValueError) as error:
                 self.report(str(error))
             self.refresh()
-            if action == "usage" and self.usage.get_label() == "Checking usage…":
-                self.usage.set_label("Check usage")
 
         proc.communicate_utf8_async(None, None, done)
 

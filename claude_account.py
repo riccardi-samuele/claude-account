@@ -173,10 +173,10 @@ def refreshed(acc):
     return t
 
 
-def limits(acc, active):
+def limits(acc, active, *, refresh=True):
     """I limiti dell'account (dict), oppure un messaggio di errore (str)."""
     try:
-        if acc["uuid"] != active:
+        if refresh and acc["uuid"] != active:
             token = refreshed(acc)["accessToken"]
         elif acc["tokens"].get("expiresAt", 0) <= now_ms():
             # L'account attivo lo rinnova solo Claude: farlo qui invaliderebbe le sessioni aperte.
